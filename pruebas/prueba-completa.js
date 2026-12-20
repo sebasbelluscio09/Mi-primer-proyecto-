@@ -113,7 +113,7 @@ const log = (...a) => console.log(...a);
   await p2.fill('form[data-form=comentario] input', 'Ok!'); await p2.click('form[data-form=comentario] button'); await p2.waitForTimeout(200);
   log('lector comento:', await p2.locator('.comentario').count());
   await p2.click('[data-action=cerrar]'); await p2.click('[data-tab=estadisticas]');
-  log('lector numeros plata:', await p2.locator('.solo-vos, .privado').count(), 'cols tabla:', await p2.locator('.tabla-comp th').count());
+  log('lector numeros plata:', await p2.locator('.solo-vos, .privado').count(), 'tabla años (debe ser 0):', await p2.locator('.tabla-comp').count());
   const [dl2] = await Promise.all([p2.waitForEvent('download'), p2.click('[data-action=exportarCsv]')]);
   log('lector csv sin plata:', !fs.readFileSync(await dl2.path(), 'utf8').includes('Recaudación'));
 

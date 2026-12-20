@@ -1506,7 +1506,7 @@
       ${barras(filasTeatro, { pct: true })}
       <div class="seccion-titulo">Público por mes</div>
       ${barras(filasMes)}
-      ${comparacionAnios()}
+      ${state.isAdmin ? comparacionAnios() : ''}
       <button class="btn bloque" data-action="exportarCsv" style="margin-top:16px">📊 Exportar todo a Excel</button>
       ${!hechas.length ? `<div class="vacio-msg" style="margin-top:14px">Las estadísticas se arman con las funciones <b>Realizadas</b>.
         Después de cada show usá “🎬 Cerrar función” para cargar cuánta gente vino.</div>` : ''}`;
@@ -2364,10 +2364,10 @@
       }
       return fila;
     });
-    return `<div class="seccion-titulo">Comparación por año</div>
+    return `<div class="seccion-titulo">Comparación por año <span class="solo-vos">🔒 solo vos</span></div>
       <div class="tabla-scroll"><table class="tabla-comp">
         <thead><tr><th>Año</th><th>Funciones</th><th>Público</th><th>Promedio</th><th>Ocupación</th>
-          ${state.isAdmin ? '<th>Cobrado 🔒</th><th>Resultado 🔒</th>' : ''}</tr></thead>
+          ${state.isAdmin ? '<th>Cobrado</th><th>Resultado</th>' : ''}</tr></thead>
         <tbody>${filas.map((r) => `<tr><td><b>${r.a}</b></td><td>${numero(r.n)}</td><td>${numero(r.total)}</td>
           <td>${r.prom != null ? numero(r.prom) : '—'}</td><td>${r.ocup != null ? r.ocup + '%' : '—'}</td>
           ${state.isAdmin ? `<td>${plata(r.cobrado)}</td><td>${plata(r.neto)}</td>` : ''}</tr>`).join('')}</tbody>
