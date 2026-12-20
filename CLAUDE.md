@@ -31,7 +31,7 @@ Desde el contenedor de Claude **no hay acceso de red a Supabase** (proxy 403): n
 - `@supabase/supabase-js@2.117.3` (UMD desde jsDelivr). Leaflet 1.9.4 desde unpkg (se carga solo al abrir el Mapa). Mapas de OpenStreetMap. Geocodificación con Nominatim (solo al guardar teatros).
 - Ingreso con **email + contraseña** (no magic link: el SMTP gratuito de Supabase no manda a externos). El admin crea usuarios en Supabase → Add user → "Auto Confirm User". **Registro público desactivado** ("Allow new users to sign up" apagado).
 - Roles: tabla `admins(email)` + función `es_admin()`. Todo usuario logueado lee; solo admin escribe (RLS en todas las tablas).
-- **Cache de Safari**: GitHub Pages cachea ~10 min. En cada cambio de CSS/JS **subí el número `?v=N` en `index.html`** (hoy `v=11`; `sw.js` VERSION `v10`).
+- **Cache de Safari**: GitHub Pages cachea ~10 min. En cada cambio de CSS/JS **subí el número `?v=N` en `index.html`** (hoy `v=12`; `sw.js` VERSION `v10`).
 
 ### Base de datos (Supabase)
 
@@ -64,7 +64,7 @@ Reglas para SQL nuevo:
 - **Sin internet**: `sw.js` (service worker) guarda la app y las librerías (red primero para archivos propios, cache primero para CDNs y mosaicos del mapa; nunca intercepta Supabase). La app guarda una copia de los datos en `localStorage` (`gira-copia-v1`) en cada carga exitosa; sin red la usa en modo **solo lectura** con una barra "📴 Sin conexión". Todo guardado/borrado pasa por `sinConexion()`. Al cerrar sesión se borra la copia. Si cambiás la lista de archivos de la app, subí `VERSION` en `sw.js`.
 - **Recordatorios** (solo admin): funciones de los próximos 7 días con algo pendiente + opciones que vencen en 3 días o menos (`opcion_vence`).
 - **Versión 6 (plan de mejoras A–C, hecho el 20/12/2026)**: hoja de ruta (modal `.hoja`, WhatsApp + imprimir con CSS `@media print`); link de entradas (botones abrir/copiar, va en WhatsApp y página pública); horarios salida/llegada; contactos por fecha (`funciones.contactos`, se pueden elegir de la agenda); agenda de contactos (Teatros → 📇 Contactos); plantillas de checklist (`PLANTILLAS_CHECKLIST`); curva de venta SVG con comparación contra la última realizada del mismo teatro (aviso si viene ≥20% abajo); comentarios del equipo; gastos por rubro en 💰; gastos generales de gira, resultado final, rentabilidad por plaza y gastos por rubro en Números (admin); comparación por año (**solo admin**, pedido del usuario); exportar CSV (`;`, con BOM, sin plata para el equipo); progreso de teatros verificados + filtro; página pública `publica.html` (textos en `js/config.js`: TITULO_PUBLICO, SUBTITULO_PUBLICO; link en Cuenta).
-- El equipo (no admin) ve calendario, mapa, números y detalle de funciones en modo lectura; no ve Teatros, recaudación ni recordatorios.
+- El equipo (no admin) ve calendario, mapa y detalle de funciones en modo lectura; no ve Teatros, recaudación ni recordatorios. En **Números** el equipo solo ve cuántas funciones se hicieron y cuántas vienen: público (totales, promedio, ocupación, por provincia, por mes), mejores teatros y comparación por año son **solo admin** (pedido del usuario). Su Excel sale sin columnas de público ni plata. (El detalle de cada función todavía les muestra entradas/asistentes: preguntarle si también quiere ocultarlo.)
 
 ## Cómo probar (antes de cada push)
 

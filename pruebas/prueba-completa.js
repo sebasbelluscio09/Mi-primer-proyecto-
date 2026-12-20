@@ -113,9 +113,11 @@ const log = (...a) => console.log(...a);
   await p2.fill('form[data-form=comentario] input', 'Ok!'); await p2.click('form[data-form=comentario] button'); await p2.waitForTimeout(200);
   log('lector comento:', await p2.locator('.comentario').count());
   await p2.click('[data-action=cerrar]'); await p2.click('[data-tab=estadisticas]');
+  log('lector numeros: tiles', await p2.locator('.tile').count(), 'secciones', await p2.$$eval('.seccion-titulo', (e) => e.map((x) => x.textContent.trim())));
   log('lector numeros plata:', await p2.locator('.solo-vos, .privado').count(), 'tabla años (debe ser 0):', await p2.locator('.tabla-comp').count());
   const [dl2] = await Promise.all([p2.waitForEvent('download'), p2.click('[data-action=exportarCsv]')]);
-  log('lector csv sin plata:', !fs.readFileSync(await dl2.path(), 'utf8').includes('Recaudación'));
+  const csv2 = fs.readFileSync(await dl2.path(), 'utf8');
+  log('lector csv sin plata ni público:', !csv2.includes('Recaudación') && !csv2.includes('Asistentes'));
 
   log('ERRORS', errs);
   await b.close();

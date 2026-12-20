@@ -1491,22 +1491,25 @@
           ${anios.map((a) => `<option ${state.statsAnio === a ? 'selected' : ''}>${a}</option>`).join('')}
         </select>
       </div>
-      <div class="tiles">
+      ${state.isAdmin ? `<div class="tiles">
         <div class="tile"><b>${numero(hechas.length)}</b><span>funciones realizadas</span></div>
         <div class="tile"><b>${numero(total)}</b><span>personas en total</span></div>
         <div class="tile"><b>${conPub.length ? numero(Math.round(total / conPub.length)) : '—'}</b><span>promedio por función</span></div>
         <div class="tile"><b>${ocupProm != null ? ocupProm + '%' : '—'}</b><span>ocupación promedio</span></div>
-      </div>
+      </div>` : `<div class="tiles">
+        <div class="tile"><b>${numero(hechas.length)}</b><span>funciones realizadas</span></div>
+        <div class="tile"><b>${numero(proximas)}</b><span>próximas confirmadas</span></div>
+      </div>`}
       <p class="small muted">${hechas.some(esPrivado) ? `Incluye ${hechas.filter(esPrivado).length} evento(s) privado(s). ` : ''}Próximamente: ${proximas} confirmada(s) y ${opciones} opción(es).
-        ${hechas.length > conPub.length ? ` · ${hechas.length - conPub.length} función(es) realizada(s) sin público cargado.` : ''}</p>
-      ${state.isAdmin ? statsPlata(enRango) + statsNegocio(enRango) : ''}
-      <div class="seccion-titulo">Público por provincia</div>
+        ${state.isAdmin && hechas.length > conPub.length ? ` · ${hechas.length - conPub.length} función(es) realizada(s) sin público cargado.` : ''}</p>
+      ${state.isAdmin ? statsPlata(enRango) + statsNegocio(enRango) + `
+      <div class="seccion-titulo">Público por provincia <span class="solo-vos">🔒 solo vos</span></div>
       ${barras(filasProv)}
-      <div class="seccion-titulo">Teatros con mejor ocupación</div>
+      <div class="seccion-titulo">Teatros con mejor ocupación <span class="solo-vos">🔒 solo vos</span></div>
       ${barras(filasTeatro, { pct: true })}
-      <div class="seccion-titulo">Público por mes</div>
+      <div class="seccion-titulo">Público por mes <span class="solo-vos">🔒 solo vos</span></div>
       ${barras(filasMes)}
-      ${state.isAdmin ? comparacionAnios() : ''}
+      ${comparacionAnios()}` : ''}
       <button class="btn bloque" data-action="exportarCsv" style="margin-top:16px">📊 Exportar todo a Excel</button>
       ${!hechas.length ? `<div class="vacio-msg" style="margin-top:14px">Las estadísticas se arman con las funciones <b>Realizadas</b>.
         Después de cada show usá “🎬 Cerrar función” para cargar cuánta gente vino.</div>` : ''}`;
@@ -2228,17 +2231,16 @@
       const s = String(v);
       return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const cab = ['Fecha', 'Hora', 'Tipo', 'Estado', 'Ciudad', 'Provincia', 'Teatro / lugar', 'Cliente', 'Capacidad',
-      'Entradas vendidas', 'Asistentes', 'Invitaciones', 'Ocupación %'];
-    if (state.isAdmin) cab.push('Recaudación / cachet', 'Gastos', 'Neto');
+    const cab = ['Fecha', 'Hora', 'Tipo', 'Estado', 'Ciudad', 'Provincia', 'Teatro / lugar', 'Cliente', 'Capacidad'];
+    if (state.isAdmin) cab.push('Entradas vendidas', 'Asistentes', 'Invitaciones', 'Ocupación %', 'Recaudación / cachet', 'Gastos', 'Neto');
     const filas = state.funciones.slice().sort(ordenFunciones).map((f) => {
       const t = teatroDe(f.teatro_id);
       const pub = publico(f);
       const fila = [f.fecha, horaCorta(f.hora), esPrivado(f) ? 'Evento privado' : 'Teatro', estadoLabel(f.estado), f.ciudad,
-        t?.provincia || f.provincia, nombreLugar(f), f.cliente, t?.capacidad, f.entradas_vendidas, f.asistentes, f.invitaciones,
-        pub != null && t?.capacidad ? Math.round(pub * 100 / t.capacidad) : null];
+        t?.provincia || f.provincia, nombreLugar(f), f.cliente, t?.capacidad];
       if (state.isAdmin) {
         const r = state.finanzas[f.id];
+        fila.push(f.entradas_vendidas, f.asistentes, f.invitaciones, pub != null && t?.capacidad ? Math.round(pub * 100 / t.capacidad) : null);
         fila.push(r?.recaudacion, r?.gastos, r && r.recaudacion != null ? Number(r.recaudacion) - Number(r.gastos || 0) : null);
       }
       return fila;
