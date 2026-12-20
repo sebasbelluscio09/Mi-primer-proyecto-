@@ -1,7 +1,6 @@
-/* Agenda de Gira — versión 2
-   Calendario + teatros + usuarios, y además: avisos de conflicto, mapa de la gira,
-   logística, checklist técnico, entradas, historial por teatro, exportar a
-   calendario, compartir por WhatsApp y documentos adjuntos.
+/* Agenda de Gira
+   Calendario, teatros y eventos privados, mapa, avisos, logística, checklist, entradas y curva de venta,
+   historial, números y rentabilidad, contactos, comentarios del equipo, hoja de ruta, exportar y modo sin internet.
    Sin herramientas de compilación: este archivo se sirve tal cual. */
 (() => {
   'use strict';
@@ -90,7 +89,7 @@
     if (/password should be at least/i.test(m)) return 'La contraseña debe tener al menos 6 caracteres.';
     if (/same.*password|different from the old/i.test(m)) return 'La nueva contraseña debe ser distinta de la anterior.';
     if (/bucket not found/i.test(m)) return 'Falta activar los documentos en Supabase (paso de actualización de la guía).';
-    if (/column .* does not exist|could not find the .* column/i.test(m)) return 'Falta ejecutar la actualización de la base de datos (ver guía).';
+    if (/column .* does not exist|could not find the .* column|relation .* does not exist|could not find the table|schema cache/i.test(m)) return 'Falta ejecutar la actualización de la base de datos (ver guía).';
     if (/exceeded the maximum allowed size|payload too large/i.test(m)) return 'El archivo es demasiado grande (máximo 50 MB).';
     return 'Ocurrió un error: ' + m;
   }
@@ -141,6 +140,7 @@
       localStorage.setItem(CLAVE_COPIA, JSON.stringify({
         guardado: new Date().toISOString(), email: state.user?.email, isAdmin: state.isAdmin,
         teatros: state.teatros, funciones: state.funciones, finanzas: state.isAdmin ? state.finanzas : {},
+        contactos: state.contactos, gastosGira: state.isAdmin ? state.gastosGira : [],
       }));
     } catch (e) { /* almacenamiento lleno o bloqueado: se sigue sin copia */ }
   }
@@ -155,6 +155,7 @@
     const c = leerCopia();
     if (!c || (emailEsperado && c.email && c.email !== emailEsperado)) return false;
     state.teatros = c.teatros || []; state.funciones = c.funciones || []; state.finanzas = c.finanzas || {};
+    state.contactos = c.contactos || []; state.gastosGira = c.gastosGira || [];
     state.isAdmin = !!c.isAdmin;
     if (!state.user) state.user = { email: c.email, deCopia: true };
     state.offline = true; state.copiaGuardada = c.guardado;
@@ -195,6 +196,8 @@
     teatros: [],
     funciones: [],
     finanzas: {},
+    gastosGira: [],
+    contactos: [],
     avisos: [],
     avisosPorFuncion: {},
     offline: false,
@@ -207,6 +210,10 @@
     verPasadas: false,
     buscaTeatro: '',
     provTeatro: '',
+    soloVerificar: false,
+    dirModo: 'teatros',
+    buscaContacto: '',
+    provContacto: '',
     mapaRango: 'proximas',
     statsAnio: 'todos',
     modalFuncionId: null,
@@ -286,9 +293,13 @@
     state.teatros = t.data;
     state.funciones = f.data;
     state.finanzas = {};
+    const c = await sb.from('contactos').select('*').order('nombre');
+    state.contactos = c.error ? [] : c.data;
+    state.gastosGira = [];
     if (state.isAdmin) {
-      const fin = await sb.from('finanzas').select('*');
+      const [fin, gg] = await Promise.all([sb.from('finanzas').select('*'), sb.from('gastos_gira').select('*').order('fecha')]);
       if (!fin.error) fin.data.forEach((r) => { state.finanzas[r.funcion_id] = r; });
+      if (!gg.error) state.gastosGira = gg.data;
     }
     calcularAvisos();
   }
@@ -314,6 +325,15 @@
       .on('postgres_changes', { event: '*', schema: 'public', table: 'funciones' }, recargarPronto)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'teatros' }, recargarPronto)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'finanzas' }, recargarPronto)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'contactos' }, recargarPronto)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'gastos_gira' }, recargarPronto)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'comentarios' }, () => {
+        if (state.modalFuncionId && document.getElementById('comentarios')) cargarComentarios(state.modalFuncionId);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'ventas' }, () => {
+        const f = state.funciones.find((x) => x.id === state.modalFuncionId);
+        if (f && document.getElementById('ventas')) cargarVentas(f);
+      })
       .subscribe();
   }
 
@@ -427,7 +447,8 @@
       html = vistaEstadisticas();
     } else if (state.vista === 'teatros') {
       html = vistaTeatros();
-      fab = '<button class="fab" data-action="nuevoTeatro">+ Teatro</button>';
+      fab = state.dirModo === 'contactos' ? '<button class="fab" data-action="nuevoContacto">+ Contacto</button>'
+        : '<button class="fab" data-action="nuevoTeatro">+ Teatro</button>';
     } else {
       html = vistaCuenta();
     }
@@ -462,6 +483,16 @@
         if (pend) faltan.push(`checklist técnico: ${pend} de ${items.length} sin tildar`);
         if (faltan.length) lista.push({ f, faltan });
       });
+    // Opciones con vencimiento cercano (aunque la función sea más adelante)
+    const limiteOpcion = sumarDias(hoy, 3);
+    state.funciones.filter((f) => f.estado === 'opcion' && f.opcion_vence && f.opcion_vence <= limiteOpcion && f.fecha >= hoy)
+      .forEach((f) => {
+        const txt = f.opcion_vence < hoy ? `⏳ la opción venció el ${fechaCorta(f.opcion_vence)}`
+          : f.opcion_vence === hoy ? '⏳ la opción vence HOY' : `⏳ la opción vence el ${fechaCorta(f.opcion_vence)}`;
+        const ya = lista.find((x) => x.f.id === f.id);
+        if (ya) ya.faltan.unshift(txt); else lista.push({ f, faltan: [txt] });
+      });
+    lista.sort((a, b) => ordenFunciones(a.f, b.f));
     return lista;
   }
 
@@ -470,7 +501,7 @@
     const r = recordatorios();
     if (!r.length) return '';
     return `<button class="aviso-banner recordatorio" data-action="verRecordatorios">
-      🔔 ${r.length === 1 ? '1 función' : `${r.length} funciones`} de esta semana con cosas pendientes <span>Ver ›</span></button>`;
+      🔔 ${r.length === 1 ? '1 fecha' : `${r.length} fechas`} con cosas pendientes <span>Ver ›</span></button>`;
   }
 
   function verRecordatorios() {
@@ -534,7 +565,8 @@
           <h3>💰 ${etiquetaPlata(f)} <span class="solo-vos">🔒 solo vos</span></h3>
           <div class="fila-2">
             <label class="campo"><span>${etiquetaPlata(f)} ($)</span><input type="number" name="recaudacion" min="0" step="any" inputmode="decimal" value="${esc(state.finanzas[f.id]?.recaudacion)}"></label>
-            <label class="campo"><span>Gastos ($)</span><input type="number" name="gastos" min="0" step="any" inputmode="decimal" value="${esc(state.finanzas[f.id]?.gastos)}"></label>
+            ${state.finanzas[f.id]?.gastos_detalle ? `<div class="campo"><span>Gastos</span><p class="small muted">${plata(state.finanzas[f.id].gastos)} (detallados en 💰)</p></div>`
+              : `<label class="campo"><span>Gastos ($)</span><input type="number" name="gastos" min="0" step="any" inputmode="decimal" value="${esc(state.finanzas[f.id]?.gastos)}"></label>`}
           </div>
         </div>
         <label class="campo"><span>¿Cómo fue?</span><textarea name="comentario_cierre"
@@ -558,7 +590,8 @@
     if ([datos.asistentes, datos.entradas_vendidas, datos.invitaciones].some((v) => v != null && (isNaN(v) || v < 0))) {
       return errorForm('Los números no pueden ser negativos.');
     }
-    const fin = { recaudacion: dinero(fd.get('recaudacion')), gastos: dinero(fd.get('gastos')) };
+    const fin = { recaudacion: dinero(fd.get('recaudacion')) };
+    if (fd.has('gastos')) fin.gastos = dinero(fd.get('gastos'));
     if ([fin.recaudacion, fin.gastos].some((v) => v != null && (isNaN(v) || v < 0))) return errorForm('Revisá los montos.');
     const id = form.dataset.id;
     const tocaFinanzas = fin.recaudacion != null || fin.gastos != null || state.finanzas[id];
@@ -579,7 +612,9 @@
     const neto = r.recaudacion != null ? Number(r.recaudacion) - Number(r.gastos || 0) : null;
     return `<div class="datos privado">
       <div class="dato"><div class="k">${etiquetaPlata(f)}</div><div class="v"><b>${plata(r.recaudacion)}</b></div></div>
-      <div class="dato"><div class="k">Gastos</div><div class="v">${plata(r.gastos)}</div></div>
+      <div class="dato"><div class="k">Gastos</div><div class="v">${plata(r.gastos)}${Object.entries(gastosDetalleDe(r)).filter(([, v]) => Number(v) > 0).length
+        ? `<div class="small muted">${Object.entries(gastosDetalleDe(r)).filter(([, v]) => Number(v) > 0)
+          .map(([k, v]) => `${esc(RUBROS[k] || k)}: ${plata(v)}`).join(' · ')}</div>` : ''}</div></div>
       <div class="dato"><div class="k">Neto</div><div class="v"><b>${plata(neto)}</b></div></div>
       ${r.notas ? `<div class="dato"><div class="k">Notas</div><div class="v multilinea">${esc(r.notas)}</div></div>` : ''}
       <div class="dato"><div class="v">${editar}</div></div>
@@ -596,9 +631,12 @@
         <button class="btn-icono" data-action="volverFuncion" data-id="${f.id}" aria-label="Volver">✕</button>
       </div>
       <form data-form="finanzas" data-id="${f.id}" novalidate>
-        <div class="fila-2">
-          <label class="campo"><span>${etiquetaPlata(f)} ($)</span><input type="number" name="recaudacion" min="0" step="any" inputmode="decimal" value="${esc(r.recaudacion)}"></label>
-          <label class="campo"><span>Gastos ($)</span><input type="number" name="gastos" min="0" step="any" inputmode="decimal" value="${esc(r.gastos)}"></label>
+        <label class="campo"><span>${etiquetaPlata(f)} ($)</span><input type="number" name="recaudacion" min="0" step="any" inputmode="decimal" value="${esc(r.recaudacion)}"></label>
+        <div class="panel">
+          <h3>Gastos de esta fecha</h3>
+          <div class="fila-2">${Object.entries(RUBROS).map(([k, l]) => `<label class="campo"><span>${l}</span>
+            <input type="number" name="g_${k}" min="0" step="any" inputmode="decimal" value="${esc(gastosDetalleDe(r)[k])}"></label>`).join('')}</div>
+          <p class="small muted" style="margin:0">El total de gastos se calcula solo.</p>
         </div>
         <label class="campo"><span>Notas</span><textarea name="notas" placeholder="${esPrivado(f) ? 'Ej: 50% de adelanto, resto contra show' : 'Ej: 70/30 con el teatro, se cobra a 15 días'}">${esc(r.notas)}</textarea></label>
         <p class="small muted">Estos datos están protegidos en la base: tu equipo no puede verlos.</p>
@@ -609,9 +647,14 @@
 
   async function guardarFinanzas(form) {
     const fd = new FormData(form);
-    const datos = { funcion_id: form.dataset.id, recaudacion: dinero(fd.get('recaudacion')), gastos: dinero(fd.get('gastos')),
+    const detalle = {};
+    Object.keys(RUBROS).forEach((k) => { const v = dinero(fd.get(`g_${k}`)); if (v != null) detalle[k] = v; });
+    const valores = Object.values(detalle);
+    const datos = { funcion_id: form.dataset.id, recaudacion: dinero(fd.get('recaudacion')),
+      gastos: valores.length ? valores.reduce((a, b) => a + b, 0) : null,
+      gastos_detalle: valores.length ? detalle : null,
       notas: String(fd.get('notas') || '').trim() || null };
-    if ([datos.recaudacion, datos.gastos].some((v) => v != null && (isNaN(v) || v < 0))) return errorForm('Revisá los números.');
+    if ([datos.recaudacion, ...valores].some((v) => v != null && (isNaN(v) || v < 0))) return errorForm('Revisá los números.');
     await guardar(form, sb.from('finanzas').upsert(datos), async () => { await cargarDatos(); verFuncion(datos.funcion_id); });
   }
 
@@ -713,7 +756,10 @@
       </select>
       <label class="check"><input type="checkbox" data-change="verPasadas" ${state.verPasadas ? 'checked' : ''}> Mostrar pasadas</label>
     </div>
-    <button class="btn bloque" data-action="exportarTodo" style="margin-bottom:6px">📆 Exportar calendario (Google / iPhone)</button>`;
+    <div class="acciones" style="margin-bottom:6px">
+      <button class="btn" data-action="exportarTodo">📆 Exportar a calendario</button>
+      <button class="btn" data-action="exportarCsv">📊 Exportar a Excel</button>
+    </div>`;
 
     if (!grupos.length) {
       return filtros + `<div class="vacio-msg">${state.funciones.length
@@ -791,6 +837,8 @@
       ${contactoHtml(f).replace('>Contacto<', '>Organizador<')}`;
 
     const logistica = [
+      f.hora_salida && `<div class="dato"><div class="k">Salida</div><div class="v">${horaCorta(f.hora_salida)} h</div></div>`,
+      f.hora_llegada && `<div class="dato"><div class="k">Llegada</div><div class="v">${horaCorta(f.hora_llegada)} h</div></div>`,
       f.prueba_sonido && `<div class="dato"><div class="k">Prueba de sonido</div><div class="v">${horaCorta(f.prueba_sonido)} h</div></div>`,
       f.traslado && `<div class="dato"><div class="k">Traslado</div><div class="v multilinea">${esc(f.traslado)}</div></div>`,
       f.hotel && `<div class="dato"><div class="k">Hotel</div><div class="v multilinea">${esc(f.hotel)}</div></div>`,
@@ -804,8 +852,12 @@
 
       ${avisos.map((a) => `<div class="aviso-box ${a.grave ? 'grave' : ''}">⚠️ ${esc(a.texto)}</div>`).join('')}
 
+      ${f.estado === 'opcion' && f.opcion_vence ? `<div class="aviso-box ${f.opcion_vence <= sumarDias(hoyISO(), 3) ? 'grave' : ''}">⏳ ${f.opcion_vence < hoyISO()
+        ? `La opción venció el ${esc(fechaCorta(f.opcion_vence))}` : `La opción vence el ${esc(fechaCorta(f.opcion_vence))}`}</div>` : ''}
+
       <div class="acciones compartir">
         <a class="btn whatsapp" href="https://wa.me/?text=${encodeURIComponent(textoWhatsApp(f))}" target="_blank" rel="noopener">💬 WhatsApp</a>
+        <button class="btn" data-action="hojaRuta" data-id="${f.id}">🗒️ Hoja de ruta</button>
         <button class="btn" data-action="agendar" data-id="${f.id}">📆 Agendar</button>
       </div>
 
@@ -820,7 +872,12 @@
         ? `<button class="btn primario bloque" data-action="cerrarFuncion" data-id="${f.id}" style="margin-bottom:14px">🎬 Cerrar función: cargar cuánta gente vino</button>` : ''}
       ${f.estado === 'realizada' ? `<h3 class="sub-titulo">🎬 Cómo fue</h3>${cierreHtml(f, t)}` : ''}
 
-      ${esPrivado(f) ? '' : `<h3 class="sub-titulo">🎟️ Entradas</h3>${entradasHtml(f, t)}`}
+      ${esPrivado(f) ? '' : `<h3 class="sub-titulo">🎟️ Entradas</h3>${entradasHtml(f, t)}
+        ${f.link_entradas ? `<div class="acciones link-entradas">
+          <a class="btn" href="${esc(f.link_entradas)}" target="_blank" rel="noopener">🎟️ Abrir venta</a>
+          <button class="btn" data-action="copiarLink" data-link="${esc(f.link_entradas)}">📋 Copiar link</button>
+        </div>` : ''}
+        <div id="ventas"></div>`}
 
       ${state.isAdmin ? `<h3 class="sub-titulo">💰 ${etiquetaPlata(f)} <span class="solo-vos">🔒 solo vos</span></h3>${finanzasHtml(f)}` : ''}
 
@@ -828,17 +885,25 @@
       ${logistica ? `<div class="datos">${logistica}</div>`
         : `<div class="vacio-msg chico">Sin datos de logística${state.isAdmin ? ' — cargalos con “Editar”' : ''}.</div>`}
 
+      <h3 class="sub-titulo">📇 Contactos de la fecha</h3>
+      <div id="contactos-fecha">${contactosFechaHtml(f)}</div>
+
       <h3 class="sub-titulo">✅ Checklist técnico</h3>
       <div id="checklist">${checklistHtml(f)}</div>
 
       <h3 class="sub-titulo">📎 Documentos</h3>
       <div id="docs"><div class="vacio-msg chico">Cargando documentos…</div></div>
 
+      <h3 class="sub-titulo">💬 Comentarios del equipo</h3>
+      <div id="comentarios"><div class="vacio-msg chico">Cargando comentarios…</div></div>
+
       ${state.isAdmin ? `<div class="acciones" style="margin-top:18px">
         <button class="btn primario" data-action="editarFuncion" data-id="${f.id}">Editar</button>
         <button class="btn peligro" data-action="borrarFuncion" data-id="${f.id}">Borrar</button>
       </div>` : ''}`);
     cargarDocs(f.id);
+    cargarComentarios(f.id);
+    if (!esPrivado(f)) cargarVentas(f);
   }
 
   function cierreHtml(f, t) {
@@ -903,7 +968,11 @@
       ${state.isAdmin ? `<form data-form="checkNuevo" class="check-nuevo" novalidate>
         <input name="texto" placeholder="Agregar ítem…" aria-label="Nuevo ítem del checklist">
         <button class="btn" type="submit">Agregar</button>
-      </form>` : ''}
+      </form>
+      <select data-change="plantilla" class="plantilla-sel" aria-label="Usar una plantilla de checklist">
+        <option value="">📋 Usar plantilla…</option>
+        ${Object.entries(PLANTILLAS_CHECKLIST).map(([k, p]) => `<option value="${k}">${p.nombre}</option>`).join('')}
+      </select>` : ''}
     </div>`;
   }
 
@@ -992,6 +1061,7 @@
     if (f.traslado) l.push(`🚐 Traslado: ${f.traslado}`);
     if (f.hotel) l.push(`🏨 Hotel: ${f.hotel}`);
     if (t && t.catering) l.push(`🍽️ Catering: ${CATERING[t.catering].replace(/^\S+ /, '')}${t.catering_notas ? ` — ${t.catering_notas}` : ''}`);
+    if (f.link_entradas) l.push(`🎟️ Entradas: ${f.link_entradas}`);
     if (f.notas) l.push(`📝 ${f.notas}`);
     if (t && (t.nombre || t.direccion)) l.push(`🗺️ ${mapaLink(t)}`);
     return l.join('\n');
@@ -1171,10 +1241,17 @@
         <label class="campo"><span>Estado</span>
           <select name="estado">${ESTADOS.map((e) =>
             `<option value="${e.v}" ${f.estado === e.v ? 'selected' : ''}>${e.label}</option>`).join('')}</select></label>
+        <label class="campo"><span>Si es Opción: ¿hasta cuándo te la guardan?</span><input type="date" name="opcion_vence" value="${esc(f.opcion_vence)}"></label>
         <label class="campo bloque-teatro" ${priv ? 'hidden' : ''}><span>Entradas vendidas</span><input type="number" name="entradas_vendidas" min="0"
           inputmode="numeric" value="${esc(f.entradas_vendidas)}" placeholder="Ej: 850"></label>
+        <label class="campo bloque-teatro" ${priv ? 'hidden' : ''}><span>Link de venta de entradas</span><input type="url" name="link_entradas" inputmode="url"
+          autocapitalize="off" value="${esc(f.link_entradas)}" placeholder="Ej: https://www.plateanet.com/..."></label>
         <div class="panel">
           <h3>🚐 Logística</h3>
+          <div class="fila-2">
+            <label class="campo"><span>Salida</span><input type="time" name="hora_salida" value="${esc(horaCorta(f.hora_salida))}"></label>
+            <label class="campo"><span>Llegada</span><input type="time" name="hora_llegada" value="${esc(horaCorta(f.hora_llegada))}"></label>
+          </div>
           <label class="campo"><span>Prueba de sonido</span><input type="time" name="prueba_sonido" value="${esc(horaCorta(f.prueba_sonido))}"></label>
           <label class="campo"><span>Traslado</span><textarea name="traslado" placeholder="Ej: Vuelo AR1234 sale 10:15 de Aeroparque. Remis al teatro.">${esc(f.traslado)}</textarea></label>
           <label class="campo"><span>Hotel</span><textarea name="hotel" placeholder="Ej: Hotel Costa Galana, 3 habitaciones, check-in 14 h">${esc(f.hotel)}</textarea></label>
@@ -1199,6 +1276,10 @@
       estado: fd.get('estado'),
       entradas_vendidas: !priv && ent ? parseInt(ent, 10) : null,
       prueba_sonido: fd.get('prueba_sonido') || null,
+      hora_salida: fd.get('hora_salida') || null,
+      hora_llegada: fd.get('hora_llegada') || null,
+      opcion_vence: fd.get('estado') === 'opcion' ? (fd.get('opcion_vence') || null) : null,
+      link_entradas: priv ? null : normalizarLink(fd.get('link_entradas')),
       traslado: txt('traslado'),
       hotel: txt('hotel'),
       notas: txt('notas'),
@@ -1418,13 +1499,15 @@
       </div>
       <p class="small muted">${hechas.some(esPrivado) ? `Incluye ${hechas.filter(esPrivado).length} evento(s) privado(s). ` : ''}Próximamente: ${proximas} confirmada(s) y ${opciones} opción(es).
         ${hechas.length > conPub.length ? ` · ${hechas.length - conPub.length} función(es) realizada(s) sin público cargado.` : ''}</p>
-      ${state.isAdmin ? statsPlata(enRango) : ''}
+      ${state.isAdmin ? statsPlata(enRango) + statsNegocio(enRango) : ''}
       <div class="seccion-titulo">Público por provincia</div>
       ${barras(filasProv)}
       <div class="seccion-titulo">Teatros con mejor ocupación</div>
       ${barras(filasTeatro, { pct: true })}
       <div class="seccion-titulo">Público por mes</div>
       ${barras(filasMes)}
+      ${comparacionAnios()}
+      <button class="btn bloque" data-action="exportarCsv" style="margin-top:16px">📊 Exportar todo a Excel</button>
       ${!hechas.length ? `<div class="vacio-msg" style="margin-top:14px">Las estadísticas se arman con las funciones <b>Realizadas</b>.
         Después de cada show usá “🎬 Cerrar función” para cargar cuánta gente vino.</div>` : ''}`;
   }
@@ -1458,10 +1541,26 @@
     const q = normalizar(state.buscaTeatro);
     return state.teatros.filter((t) =>
       (!state.provTeatro || t.provincia === state.provTeatro) &&
+      (!state.soloVerificar || t.a_verificar) &&
       (!q || normalizar(`${t.nombre} ${t.ciudad} ${t.provincia}`).includes(q)));
   }
 
   function vistaTeatros() {
+    const seg = `<div class="segmented" role="tablist">
+      <button data-action="dirModo" data-modo="teatros" class="${state.dirModo === 'teatros' ? 'activo' : ''}">🎭 Teatros</button>
+      <button data-action="dirModo" data-modo="contactos" class="${state.dirModo === 'contactos' ? 'activo' : ''}">📇 Contactos</button>
+    </div>`;
+    if (state.dirModo === 'contactos') return seg + vistaContactos();
+    const verificados = state.teatros.filter((t) => !t.a_verificar).length;
+    const progreso = state.teatros.length ? `<div class="panel progreso">
+      <div class="small"><b>${verificados} de ${state.teatros.length}</b> teatros con datos verificados</div>
+      <div class="barra"><div style="width:${Math.round(verificados * 100 / state.teatros.length)}%"></div></div>
+      <label class="check"><input type="checkbox" data-change="soloVerificar" ${state.soloVerificar ? 'checked' : ''}> Mostrar solo los que faltan verificar</label>
+    </div>` : '';
+    return seg + progreso + vistaTeatrosLista();
+  }
+
+  function vistaTeatrosLista() {
     const provs = [...new Set(state.teatros.map((t) => t.provincia))].sort((a, b) => a.localeCompare(b, 'es'));
     return `<div class="filtros">
         <input type="search" data-input="buscaTeatro" placeholder="Buscar por nombre o ciudad" value="${esc(state.buscaTeatro)}" aria-label="Buscar teatro">
@@ -1701,6 +1800,15 @@
             : 'Equipo: puede ver el calendario y los datos de cada función.'}</div></div>
         </div>
       </div>
+      ${state.isAdmin ? `<div class="panel">
+        <h3>🌐 Página pública de la gira</h3>
+        <p class="small muted" style="margin-top:-4px">Solo muestra las funciones <b>confirmadas en teatros</b> que vienen, con su link de entradas.
+          Nada interno: ni privados, ni opciones, ni números. Ideal para redes.</p>
+        <div class="acciones">
+          <a class="btn" href="${esc(linkPaginaPublica())}" target="_blank" rel="noopener">Ver página</a>
+          <button class="btn" data-action="copiarLink" data-link="${esc(linkPaginaPublica())}">📋 Copiar link</button>
+        </div>
+      </div>` : ''}
       <div class="panel">
         <h3>Cambiar contraseña</h3>
         <form data-form="clave" novalidate>
@@ -1712,6 +1820,562 @@
       </div>
       <button class="btn bloque" data-action="salir">Cerrar sesión</button>`;
   }
+
+  // ---------- Contactos (por fecha y agenda general) ----------
+  const ROLES_CONTACTO = ['Técnico local', 'Productor local', 'Prensa', 'Chofer', 'Hotel', 'Sala / teatro', 'Otro'];
+  // Número para wa.me: solo dígitos, con 54 9 adelante si es un número argentino sin prefijo.
+  const waNumero = (t) => {
+    let d = String(t || '').replace(/\D/g, '');
+    if (!d) return '';
+    if (d.startsWith('54')) return d;
+    d = d.replace(/^0/, '');
+    return '549' + d;
+  };
+  const contactosDe = (f) => (Array.isArray(f.contactos) ? f.contactos : []);
+
+  function filaContacto(c, { borrar = '', extra = '' } = {}) {
+    const tel = c.telefono ? `<a class="mini-btn" href="${telLink(c.telefono)}" aria-label="Llamar a ${esc(c.nombre)}">📞</a>
+      <a class="mini-btn" href="https://wa.me/${waNumero(c.telefono)}" target="_blank" rel="noopener" aria-label="WhatsApp a ${esc(c.nombre)}">💬</a>` : '';
+    const mail = c.email ? `<a class="mini-btn" href="mailto:${esc(c.email)}" aria-label="Email a ${esc(c.nombre)}">✉️</a>` : '';
+    return `<div class="contacto-fila">
+      <div class="contacto-info"><b>${esc(c.nombre)}</b>${c.rol ? ` <span class="badge rol">${esc(c.rol)}</span>` : ''}
+        <div class="small muted">${esc([c.telefono, c.email, extra].filter(Boolean).join(' · '))}</div></div>
+      <div class="contacto-acc">${tel}${mail}${borrar}</div>
+    </div>`;
+  }
+
+  function contactosFechaHtml(f) {
+    const items = contactosDe(f);
+    const lista = items.length
+      ? items.map((c, i) => filaContacto(c, { borrar: state.isAdmin
+        ? `<button class="x" data-action="quitarContactoFecha" data-i="${i}" aria-label="Quitar contacto">✕</button>` : '' })).join('')
+      : '<div class="vacio-msg chico">Sin contactos cargados para esta fecha.</div>';
+    if (!state.isAdmin) return `<div class="panel">${lista}</div>`;
+    const prov = teatroDe(f.teatro_id)?.provincia || f.provincia;
+    const agenda = state.contactos.slice().sort((a, b) =>
+      ((b.provincia === prov) - (a.provincia === prov)) || a.nombre.localeCompare(b.nombre, 'es'));
+    return `<div class="panel">${lista}
+      <form data-form="contactoFecha" class="contacto-nuevo" novalidate>
+        ${agenda.length ? `<select data-change="desdeAgenda" aria-label="Elegir de la agenda">
+          <option value="">📇 Elegir de la agenda…</option>
+          ${agenda.map((c) => `<option value="${c.id}">${esc(c.nombre)}${c.rol ? ` · ${esc(c.rol)}` : ''}${c.provincia ? ` (${esc(c.provincia)})` : ''}</option>`).join('')}
+        </select>` : ''}
+        <div class="fila-2">
+          <input name="nombre" placeholder="Nombre" aria-label="Nombre">
+          <select name="rol" aria-label="Rol">${ROLES_CONTACTO.map((r) => `<option>${r}</option>`).join('')}</select>
+        </div>
+        <div class="fila-2">
+          <input name="telefono" type="tel" placeholder="Teléfono" aria-label="Teléfono">
+          <input name="email" type="email" placeholder="Email (opcional)" aria-label="Email">
+        </div>
+        <button class="btn bloque" type="submit">+ Agregar contacto</button>
+      </form></div>`;
+  }
+
+  async function guardarContactosFecha(items) {
+    if (sinConexion()) return;
+    const f = state.funciones.find((x) => x.id === state.modalFuncionId);
+    if (!f) return;
+    const anterior = f.contactos;
+    f.contactos = items;
+    const $c = document.getElementById('contactos-fecha');
+    if ($c) $c.innerHTML = contactosFechaHtml(f);
+    const { error } = await sb.from('funciones').update({ contactos: items }).eq('id', f.id);
+    if (error) {
+      f.contactos = anterior;
+      if ($c) $c.innerHTML = contactosFechaHtml(f);
+      toast(traducirError(error), true);
+    }
+  }
+
+  // Agenda general (pestaña Teatros → Contactos, solo administrador)
+  function contactosFiltrados() {
+    const q = normalizar(state.buscaContacto);
+    return state.contactos.filter((c) =>
+      (!state.provContacto || c.provincia === state.provContacto) &&
+      (!q || normalizar(`${c.nombre} ${c.rol} ${c.ciudad} ${c.provincia}`).includes(q)));
+  }
+  function vistaContactos() {
+    const provs = [...new Set(state.contactos.map((c) => c.provincia).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+    return `<div class="filtros">
+        <input type="search" data-input="buscaContacto" placeholder="Buscar por nombre, rol o ciudad" value="${esc(state.buscaContacto)}" aria-label="Buscar contacto">
+        <select data-change="provContacto" aria-label="Filtrar por provincia">
+          <option value="">Todas las provincias</option>
+          ${provs.map((p) => `<option ${state.provContacto === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+        </select>
+      </div>
+      <div id="lista-contactos">${listaContactos()}</div>`;
+  }
+  function listaContactos() {
+    const cs = contactosFiltrados();
+    if (!state.contactos.length) return '<div class="vacio-msg">Todavía no hay contactos. Tocá “+ Contacto” para cargar productores, técnicos, prensa…</div>';
+    if (!cs.length) return '<div class="vacio-msg">No se encontraron contactos.</div>';
+    return `<p class="small muted">${cs.length} contacto(s)</p><div class="panel">${cs.map((c) => filaContacto(c, {
+      extra: [c.ciudad, c.provincia].filter(Boolean).join(', '),
+      borrar: `<button class="mini-btn" data-action="editarContacto" data-id="${c.id}" aria-label="Editar">✏️</button>` })).join('')}</div>`;
+  }
+  function formContacto(id) {
+    const c = id ? state.contactos.find((x) => x.id === id) : {};
+    if (!c) return;
+    const campo = (name, label, type = 'text', extra = '') =>
+      `<label class="campo"><span>${label}</span><input type="${type}" name="${name}" value="${esc(c[name])}" ${extra}></label>`;
+    abrirModal(`
+      <div class="modal-cab">
+        <h2>${id ? 'Editar contacto' : 'Nuevo contacto'}</h2>
+        <button class="btn-icono" data-action="cerrar" aria-label="Cerrar">✕</button>
+      </div>
+      <form data-form="contacto" data-id="${id || ''}" novalidate>
+        ${campo('nombre', 'Nombre *', 'text', 'required')}
+        <label class="campo"><span>Rol</span><input name="rol" list="roles-contacto" value="${esc(c.rol)}" placeholder="Ej: Productor local">
+          <datalist id="roles-contacto">${ROLES_CONTACTO.map((r) => `<option value="${r}">`).join('')}</datalist></label>
+        <div class="fila-2">
+          ${campo('ciudad', 'Ciudad')}
+          <label class="campo"><span>Provincia</span><select name="provincia">
+            <option value="">Elegir…</option>
+            ${PROVINCIAS.map((p) => `<option ${c.provincia === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select></label>
+        </div>
+        ${campo('telefono', 'Teléfono', 'tel')}
+        ${campo('email', 'Email', 'email')}
+        <label class="campo"><span>Notas</span><textarea name="notas">${esc(c.notas)}</textarea></label>
+        <p class="error" id="form-error" hidden></p>
+        <button class="btn primario bloque" type="submit">Guardar</button>
+        ${id ? `<button class="btn peligro bloque" type="button" data-action="borrarContacto" data-id="${id}" style="margin-top:10px">Borrar contacto</button>` : ''}
+      </form>`);
+  }
+  async function guardarContacto(form) {
+    const fd = new FormData(form);
+    const txt = (k) => String(fd.get(k) || '').trim() || null;
+    const datos = { nombre: txt('nombre'), rol: txt('rol'), ciudad: txt('ciudad'), provincia: txt('provincia'),
+      telefono: txt('telefono'), email: txt('email'), notas: txt('notas') };
+    if (!datos.nombre) return errorForm('Escribí el nombre.');
+    const id = form.dataset.id;
+    await guardar(form, id ? sb.from('contactos').update(datos).eq('id', id) : sb.from('contactos').insert(datos));
+  }
+  async function borrarContacto(id) {
+    if (sinConexion()) return;
+    const c = state.contactos.find((x) => x.id === id);
+    if (!c || !confirm(`¿Borrar a ${c.nombre} de la agenda?`)) return;
+    const { error } = await sb.from('contactos').delete().eq('id', id);
+    if (error) return toast(traducirError(error), true);
+    cerrarModal(); await cargarDatos(); renderMain(); toast('Contacto borrado');
+  }
+
+  // ---------- Hoja de ruta del día ----------
+  function itinerario(f) {
+    const pasos = [
+      f.hora_salida && [f.hora_salida, 'Salida'],
+      f.hora_llegada && [f.hora_llegada, `Llegada a ${f.ciudad}`],
+      f.prueba_sonido && [f.prueba_sonido, 'Prueba de sonido'],
+      f.hora && [f.hora, esPrivado(f) ? 'Show' : 'Función'],
+    ].filter(Boolean);
+    return pasos.sort((a, b) => a[0].localeCompare(b[0]));
+  }
+
+  function contactosHoja(f) {
+    const t = teatroDe(f.teatro_id);
+    const lista = [];
+    if (esPrivado(f) && (f.contacto_nombre || f.contacto_telefono)) {
+      lista.push({ nombre: f.contacto_nombre || 'Organizador', rol: 'Organizador', telefono: f.contacto_telefono, email: f.contacto_email });
+    }
+    if (t && (t.contacto_nombre || t.contacto_telefono)) {
+      lista.push({ nombre: t.contacto_nombre || t.nombre, rol: 'Teatro', telefono: t.contacto_telefono, email: t.contacto_email });
+    }
+    return lista.concat(contactosDe(f));
+  }
+
+  function textoHojaRuta(f) {
+    const lugar = lugarDe(f);
+    const t = teatroDe(f.teatro_id);
+    const l = [`🗒️ *HOJA DE RUTA* — ${capitalizar(fechaLarga(f.fecha))}`, `${esPrivado(f) ? '🎤' : '🎭'} *${f.ciudad}*${lugar?.nombre ? ` · ${lugar.nombre}` : ''}`];
+    if (lugar?.direccion) l.push(`📍 ${lugar.direccion}`);
+    const it = itinerario(f);
+    if (it.length) { l.push('', '*Horarios*'); it.forEach(([h, txt]) => l.push(`${horaCorta(h)} h — ${txt}`)); }
+    if (f.traslado) l.push('', `🚐 *Traslado:* ${f.traslado}`);
+    if (f.hotel) l.push(`🏨 *Hotel:* ${f.hotel}`);
+    if (t && t.catering) l.push(`🍽️ *Catering:* ${CATERING[t.catering].replace(/^\S+ /, '')}${t.catering_notas ? ` — ${t.catering_notas}` : ''}`);
+    const cs = contactosHoja(f);
+    if (cs.length) { l.push('', '*Contactos*'); cs.forEach((c) => l.push(`• ${c.nombre}${c.rol ? ` (${c.rol})` : ''}${c.telefono ? `: ${c.telefono}` : ''}`)); }
+    if (f.notas) l.push('', `📝 ${f.notas}`);
+    if (lugar && (lugar.nombre || lugar.direccion)) l.push('', `🗺️ ${mapaLink(lugar)}`);
+    return l.join('\n');
+  }
+
+  function hojaRuta(id) {
+    const f = state.funciones.find((x) => x.id === id);
+    if (!f) return;
+    const lugar = lugarDe(f);
+    const t = teatroDe(f.teatro_id);
+    const it = itinerario(f);
+    const cs = contactosHoja(f);
+    abrirModal(`
+      <div class="modal-cab no-print">
+        <div><h2>🗒️ Hoja de ruta</h2><div class="sub">Para compartir con el equipo</div></div>
+        <button class="btn-icono" data-action="volverFuncion" data-id="${f.id}" aria-label="Volver">✕</button>
+      </div>
+      <div class="acciones compartir no-print">
+        <a class="btn whatsapp" href="https://wa.me/?text=${encodeURIComponent(textoHojaRuta(f))}" target="_blank" rel="noopener">💬 WhatsApp</a>
+        <button class="btn" data-action="imprimir">🖨️ Imprimir / PDF</button>
+      </div>
+      <div class="hoja">
+        <div class="hoja-cab">
+          <div class="hoja-fecha">${esc(capitalizar(fechaLarga(f.fecha)))}</div>
+          <div class="hoja-ciudad">${esPrivado(f) ? '🎤' : '🎭'} ${esc(f.ciudad)}</div>
+          ${lugar?.nombre ? `<div class="hoja-lugar">${esc(lugar.nombre)}${lugar.direccion ? ` · ${esc(lugar.direccion)}` : ''}</div>` : ''}
+        </div>
+        <h3>Horarios</h3>
+        ${it.length ? `<table class="hoja-tabla">${it.map(([h, txt]) => `<tr><td class="hora">${horaCorta(h)}</td><td>${esc(txt)}</td></tr>`).join('')}</table>`
+          : '<p class="muted">Sin horarios cargados. Completalos con “Editar” (salida, llegada, prueba de sonido, función).</p>'}
+        ${f.traslado || f.hotel || (t && t.catering) ? `<h3>Logística</h3><table class="hoja-tabla">
+          ${f.traslado ? `<tr><td class="k">Traslado</td><td class="multilinea">${esc(f.traslado)}</td></tr>` : ''}
+          ${f.hotel ? `<tr><td class="k">Hotel</td><td class="multilinea">${esc(f.hotel)}</td></tr>` : ''}
+          ${t && t.catering ? `<tr><td class="k">Catering</td><td>${esc(CATERING[t.catering].replace(/^\S+ /, ''))}${t.catering_notas ? ` — ${esc(t.catering_notas)}` : ''}</td></tr>` : ''}
+        </table>` : ''}
+        ${cs.length ? `<h3>Contactos</h3><table class="hoja-tabla">${cs.map((c) => `<tr><td class="k">${esc(c.rol || '')}</td>
+          <td><b>${esc(c.nombre)}</b>${c.telefono ? ` · <a href="${telLink(c.telefono)}">${esc(c.telefono)}</a>` : ''}</td></tr>`).join('')}</table>` : ''}
+        ${f.notas ? `<h3>Notas</h3><p class="multilinea">${esc(f.notas)}</p>` : ''}
+      </div>`);
+  }
+
+  // ---------- Link de entradas ----------
+  const normalizarLink = (v) => {
+    const t = String(v || '').trim();
+    if (!t) return null;
+    return /^https?:\/\//i.test(t) ? t : `https://${t}`;
+  };
+  async function copiarTexto(texto, aviso = 'Copiado ✓') {
+    try { await navigator.clipboard.writeText(texto); toast(aviso); } catch (e) { prompt('Copiá este texto:', texto); }
+  }
+
+  // ---------- Plantillas de checklist ----------
+  const PLANTILLAS_CHECKLIST = {
+    base: { nombre: 'Básica', items: CHECKLIST_BASE },
+    sala_chica: { nombre: 'Sala chica', items: ['Rider técnico enviado', 'Sonido confirmado', 'Luces básicas confirmadas',
+      'Micrófono inalámbrico', 'Camarín y catering', 'Prueba de sonido realizada'] },
+    sala_grande: { nombre: 'Sala grande', items: ['Rider técnico enviado', 'Rider técnico confirmado por el teatro', 'Plano de luces enviado',
+      'Sonido confirmado', 'Luces confirmadas', 'Pantalla / proyector', 'Operador de luces y sonido', 'Retornos / monitoreo',
+      'Camarines y catering', 'Acreditaciones y seguridad', 'Prueba de sonido realizada'] },
+    festival: { nombre: 'Festival / aire libre', items: ['Horario de escenario confirmado', 'Rider técnico enviado al festival',
+      'Backline y sonido del escenario', 'Camarín / trailer', 'Acreditaciones del equipo', 'Plan por lluvia',
+      'Estacionamiento / acceso de vehículos', 'Prueba de sonido o line check'] },
+    corporativo: { nombre: 'Evento corporativo', items: ['Contrato firmado', 'Adelanto cobrado', 'Duración del show acordada',
+      'Contenido / temas a evitar confirmados', 'Sonido y micrófono del salón', 'Camarín / sala de espera',
+      'Horario de llegada y acceso', 'Facturación enviada'] },
+  };
+
+  function aplicarPlantilla(clave) {
+    const f = state.funciones.find((x) => x.id === state.modalFuncionId);
+    const p = PLANTILLAS_CHECKLIST[clave];
+    if (!f || !p) return;
+    if (!confirm(`¿Reemplazar el checklist por la plantilla “${p.nombre}”? Los ítems que ya estaban tildados se mantienen.`)) {
+      const $c = document.getElementById('checklist'); if ($c) $c.innerHTML = checklistHtml(f);
+      return;
+    }
+    const hechos = new Set(checklistDe(f).filter((i) => i.hecho).map((i) => normalizar(i.texto)));
+    guardarChecklist(p.items.map((texto) => ({ texto, hecho: hechos.has(normalizar(texto)) })));
+  }
+
+  // ---------- Curva de venta de entradas ----------
+  const diasEntre = (desde, hasta) => Math.round((aFecha(hasta) - aFecha(desde)) / 864e5);
+
+  async function cargarVentas(f) {
+    const $v = document.getElementById('ventas');
+    if (!$v) return;
+    if (state.offline || !navigator.onLine) { $v.innerHTML = ''; return; }
+    const anterior = state.funciones.filter((x) => x.teatro_id && x.teatro_id === f.teatro_id && x.id !== f.id
+      && x.fecha < f.fecha && x.estado === 'realizada').sort(ordenFunciones).pop();
+    const ids = [f.id, anterior?.id].filter(Boolean);
+    const { data, error } = await sb.from('ventas').select('*').in('funcion_id', ids).order('fecha');
+    if (state.modalFuncionId !== f.id || !document.getElementById('ventas')) return;
+    if (error) { $v.innerHTML = ''; return; }
+    const serie = (fn) => (fn ? data.filter((r) => r.funcion_id === fn.id)
+      .map((r) => ({ d: -diasEntre(r.fecha, fn.fecha), v: r.vendidas })) : []);
+    $v.innerHTML = curvaVentasHtml(f, serie(f), anterior, serie(anterior));
+  }
+
+  // Valor de una serie en un día dado (interpolando entre puntos).
+  function valorEn(serie, d) {
+    if (!serie.length) return null;
+    const s = serie.slice().sort((a, b) => a.d - b.d);
+    if (d <= s[0].d) return s[0].d === d ? s[0].v : null;
+    for (let i = 1; i < s.length; i++) {
+      if (d <= s[i].d) {
+        const a = s[i - 1]; const b = s[i];
+        return Math.round(a.v + (b.v - a.v) * (d - a.d) / (b.d - a.d));
+      }
+    }
+    return s[s.length - 1].v;
+  }
+
+  function curvaVentasHtml(f, actual, anterior, serieAnt) {
+    const t = teatroDe(f.teatro_id);
+    const form = state.isAdmin && f.estado !== 'realizada' && f.estado !== 'cancelada' ? `
+      <form data-form="venta" data-id="${f.id}" class="venta-form" novalidate>
+        <input type="number" name="vendidas" min="0" inputmode="numeric" placeholder="Vendidas hoy" aria-label="Entradas vendidas al día de hoy"
+          value="${esc(f.entradas_vendidas)}">
+        <button class="btn" type="submit">Actualizar venta</button>
+      </form>` : '';
+    if (actual.length < 1 && serieAnt.length < 1) {
+      return `${form}<p class="small muted">${state.isAdmin && form ? 'Cargá las vendidas cada pocos días y se arma la curva de venta.' : ''}</p>`;
+    }
+    const todos = actual.concat(serieAnt);
+    const minD = Math.min(-14, ...todos.map((p) => p.d));
+    const maxV = Math.max(10, t?.capacidad || 0, ...todos.map((p) => p.v));
+    const W = 340; const H = 170; const L = 40; const R = 12; const T = 12; const B = 28;
+    const x = (d) => L + (d - minD) * (W - L - R) / (0 - minD);
+    const y = (v) => T + (H - T - B) * (1 - v / maxV);
+    const linea = (s) => s.slice().sort((a, b) => a.d - b.d).map((p) => `${x(p.d).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
+    const puntos = (s, cls, nombre) => s.map((p) => `<circle class="${cls}" cx="${x(p.d).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="4">
+      <title>${nombre}: ${numero(p.v)} vendidas, ${p.d === 0 ? 'día de la función' : `${-p.d} días antes`}</title></circle>`).join('');
+    const marcasX = [minD, Math.round(minD / 2), 0];
+    let analisis = '';
+    const ult = actual.slice().sort((a, b) => a.d - b.d).pop();
+    if (ult && serieAnt.length) {
+      const ref = valorEn(serieAnt, ult.d);
+      if (ref) {
+        const pct = Math.round((ult.v - ref) * 100 / ref);
+        analisis = pct <= -20 ? `<div class="aviso-box grave">⚠️ Viene más floja que la vez anterior: ${numero(ult.v)} contra ${numero(ref)} a ${-ult.d} días (${pct}%).</div>`
+          : pct >= 10 ? `<div class="aviso-box ok">👍 Viene mejor que la vez anterior: ${numero(ult.v)} contra ${numero(ref)} a ${-ult.d} días (+${pct}%).</div>`
+            : `<div class="aviso-box">Viene parecida a la vez anterior: ${numero(ult.v)} contra ${numero(ref)} a ${-ult.d} días.</div>`;
+      }
+    }
+    return `${form}${analisis}
+      <div class="curva">
+        <div class="leyenda-curva">
+          <span><i class="sw actual"></i>Esta función</span>
+          ${serieAnt.length ? `<span><i class="sw anterior"></i>Vez anterior (${esc(fechaCorta(anterior.fecha))} ${anterior.fecha.slice(0, 4)})</span>` : ''}
+        </div>
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Curva de venta de entradas">
+          <line class="eje" x1="${L}" y1="${y(0)}" x2="${W - R}" y2="${y(0)}"/>
+          ${t?.capacidad ? `<line class="cap" x1="${L}" y1="${y(t.capacidad)}" x2="${W - R}" y2="${y(t.capacidad)}"/>
+            <text class="lbl" x="${W - R}" y="${y(t.capacidad) - 4}" text-anchor="end">Capacidad ${numero(t.capacidad)}</text>` : ''}
+          <text class="lbl" x="${L - 6}" y="${y(maxV) + 4}" text-anchor="end">${numero(maxV)}</text>
+          <text class="lbl" x="${L - 6}" y="${y(0) + 4}" text-anchor="end">0</text>
+          ${marcasX.map((d, i) => `<text class="lbl" x="${x(d)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === marcasX.length - 1 ? 'end' : 'middle'}">${d === 0 ? 'Función' : `${-d} días antes`}</text>`).join('')}
+          ${serieAnt.length > 1 ? `<polyline class="l-anterior" points="${linea(serieAnt)}"/>` : ''}
+          ${actual.length > 1 ? `<polyline class="l-actual" points="${linea(actual)}"/>` : ''}
+          ${puntos(serieAnt, 'p-anterior', 'Vez anterior')}${puntos(actual, 'p-actual', 'Esta función')}
+          ${ult ? `<text class="lbl fuerte" x="${Math.min(x(ult.d), W - R - 2)}" y="${y(ult.v) - 9}" text-anchor="end">${numero(ult.v)}</text>` : ''}
+        </svg>
+      </div>`;
+  }
+
+  async function guardarVenta(form) {
+    if (sinConexion()) return;
+    const v = String(form.vendidas.value || '').trim();
+    const n = v === '' ? NaN : parseInt(v, 10);
+    if (isNaN(n) || n < 0) return toast('Escribí cuántas entradas van vendidas.', true);
+    const id = form.dataset.id;
+    const btn = form.querySelector('[type=submit]'); btn.disabled = true;
+    const r1 = await sb.from('ventas').upsert({ funcion_id: id, fecha: hoyISO(), vendidas: n });
+    if (r1.error) { btn.disabled = false; return toast(traducirError(r1.error), true); }
+    const r2 = await sb.from('funciones').update({ entradas_vendidas: n }).eq('id', id);
+    if (r2.error) { btn.disabled = false; return toast(traducirError(r2.error), true); }
+    await cargarDatos(); renderMain(); verFuncion(id);
+    toast('Venta actualizada ✓');
+  }
+
+  // ---------- Comentarios del equipo ----------
+  const nombreAutor = (email) => {
+    const base = String(email || '').split('@')[0].replace(/[._-]+/g, ' ');
+    return capitalizar(base || 'Alguien');
+  };
+  async function cargarComentarios(fid) {
+    const $c = document.getElementById('comentarios');
+    if (!$c) return;
+    if (state.offline || !navigator.onLine) {
+      $c.innerHTML = '<div class="vacio-msg chico">📴 Los comentarios se ven cuando haya conexión.</div>';
+      return;
+    }
+    const { data, error } = await sb.from('comentarios').select('*').eq('funcion_id', fid).order('creado_en');
+    if (state.modalFuncionId !== fid || !document.getElementById('comentarios')) return;
+    if (error) { $c.innerHTML = `<div class="vacio-msg chico">${esc(traducirError(error))}</div>`; return; }
+    const yo = normalizar(state.user?.email);
+    $c.innerHTML = `<div class="panel comentarios">
+      ${data.length ? data.map((c) => `<div class="comentario">
+        <div class="comentario-cab"><b>${esc(nombreAutor(c.autor))}</b>
+          <span class="small muted">${new Date(c.creado_en).toLocaleString('es-AR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+          ${normalizar(c.autor) === yo || state.isAdmin ? `<button class="x" data-action="borrarComentario" data-id="${c.id}" aria-label="Borrar comentario">✕</button>` : ''}</div>
+        <div class="multilinea">${esc(c.texto)}</div></div>`).join('')
+        : '<p class="small muted">Todavía no hay comentarios. Cualquiera del equipo puede dejar uno.</p>'}
+      <form data-form="comentario" class="check-nuevo" novalidate>
+        <input name="texto" maxlength="2000" placeholder="Escribí un comentario…" aria-label="Nuevo comentario">
+        <button class="btn" type="submit">Enviar</button>
+      </form></div>`;
+  }
+  async function enviarComentario(form) {
+    if (sinConexion()) return;
+    const texto = form.texto.value.trim();
+    const fid = state.modalFuncionId;
+    if (!texto || !fid) return;
+    form.querySelector('[type=submit]').disabled = true;
+    const { error } = await sb.from('comentarios').insert({ funcion_id: fid, autor: String(state.user.email).toLowerCase(), texto });
+    if (error) { form.querySelector('[type=submit]').disabled = false; return toast(traducirError(error), true); }
+    cargarComentarios(fid);
+  }
+  async function borrarComentario(id) {
+    if (sinConexion() || !confirm('¿Borrar este comentario?')) return;
+    const { error } = await sb.from('comentarios').delete().eq('id', id);
+    if (error) return toast(traducirError(error), true);
+    cargarComentarios(state.modalFuncionId);
+  }
+
+  // ---------- Exportar a Excel (CSV) ----------
+  function exportarCsv() {
+    const sep = ';';
+    const celda = (v) => {
+      if (v == null) return '';
+      const s = String(v);
+      return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const cab = ['Fecha', 'Hora', 'Tipo', 'Estado', 'Ciudad', 'Provincia', 'Teatro / lugar', 'Cliente', 'Capacidad',
+      'Entradas vendidas', 'Asistentes', 'Invitaciones', 'Ocupación %'];
+    if (state.isAdmin) cab.push('Recaudación / cachet', 'Gastos', 'Neto');
+    const filas = state.funciones.slice().sort(ordenFunciones).map((f) => {
+      const t = teatroDe(f.teatro_id);
+      const pub = publico(f);
+      const fila = [f.fecha, horaCorta(f.hora), esPrivado(f) ? 'Evento privado' : 'Teatro', estadoLabel(f.estado), f.ciudad,
+        t?.provincia || f.provincia, nombreLugar(f), f.cliente, t?.capacidad, f.entradas_vendidas, f.asistentes, f.invitaciones,
+        pub != null && t?.capacidad ? Math.round(pub * 100 / t.capacidad) : null];
+      if (state.isAdmin) {
+        const r = state.finanzas[f.id];
+        fila.push(r?.recaudacion, r?.gastos, r && r.recaudacion != null ? Number(r.recaudacion) - Number(r.gastos || 0) : null);
+      }
+      return fila;
+    });
+    const csv = '\ufeff' + [cab].concat(filas).map((fila) => fila.map(celda).join(sep)).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `gira-${hoyISO()}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast('Planilla descargada ✓');
+  }
+
+  // ---------- Gastos generales de la gira (solo administrador) ----------
+  const RUBROS = {
+    micro: 'Micro / combi', vuelos: 'Vuelos', hotel: 'Hotel', viaticos: 'Viáticos / comidas',
+    tecnica: 'Técnica / sonido / luces', publicidad: 'Publicidad', otros: 'Otros',
+  };
+  const gastosDetalleDe = (r) => (r && r.gastos_detalle && typeof r.gastos_detalle === 'object' ? r.gastos_detalle
+    : (r && r.gastos != null ? { otros: Number(r.gastos) } : {}));
+
+  function formGastoGira(id) {
+    const g = id ? state.gastosGira.find((x) => x.id === id) : { fecha: hoyISO(), rubro: 'micro' };
+    if (!g) return;
+    abrirModal(`
+      <div class="modal-cab">
+        <div><h2>🧾 ${id ? 'Editar gasto' : 'Nuevo gasto de gira'}</h2><div class="sub">Gastos que no son de una sola fecha · 🔒 solo vos</div></div>
+        <button class="btn-icono" data-action="cerrar" aria-label="Cerrar">✕</button>
+      </div>
+      <form data-form="gastoGira" data-id="${id || ''}" novalidate>
+        <div class="fila-2">
+          <label class="campo"><span>Fecha *</span><input type="date" name="fecha" value="${esc(g.fecha)}" required></label>
+          <label class="campo"><span>Monto ($) *</span><input type="number" name="monto" min="0" step="any" inputmode="decimal" value="${esc(g.monto)}" required></label>
+        </div>
+        <label class="campo"><span>Rubro</span><select name="rubro">
+          ${Object.entries(RUBROS).map(([v, l]) => `<option value="${v}" ${g.rubro === v ? 'selected' : ''}>${l}</option>`).join('')}
+        </select></label>
+        <label class="campo"><span>Concepto / tramo</span><input name="concepto" value="${esc(g.concepto)}" placeholder="Ej: Micro Rosario → Córdoba"></label>
+        <p class="error" id="form-error" hidden></p>
+        <button class="btn primario bloque" type="submit">Guardar</button>
+        ${id ? `<button class="btn peligro bloque" type="button" data-action="borrarGastoGira" data-id="${id}" style="margin-top:10px">Borrar gasto</button>` : ''}
+      </form>`);
+  }
+  async function guardarGastoGira(form) {
+    const fd = new FormData(form);
+    const datos = { fecha: fd.get('fecha'), monto: dinero(fd.get('monto')), rubro: fd.get('rubro'),
+      concepto: String(fd.get('concepto') || '').trim() || null };
+    if (!datos.fecha) return errorForm('Elegí la fecha.');
+    if (datos.monto == null || isNaN(datos.monto) || datos.monto < 0) return errorForm('Escribí el monto.');
+    const id = form.dataset.id;
+    await guardar(form, id ? sb.from('gastos_gira').update(datos).eq('id', id) : sb.from('gastos_gira').insert(datos));
+  }
+  async function borrarGastoGira(id) {
+    if (sinConexion() || !confirm('¿Borrar este gasto?')) return;
+    const { error } = await sb.from('gastos_gira').delete().eq('id', id);
+    if (error) return toast(traducirError(error), true);
+    cerrarModal(); await cargarDatos(); renderMain(); toast('Gasto borrado');
+  }
+
+  // ---------- Números: rentabilidad, gastos de gira y comparación de años ----------
+  function statsNegocio(enRango) {
+    const conPlata = state.funciones.filter((f) => enRango(f) && f.estado !== 'cancelada' && state.finanzas[f.id]?.recaudacion != null);
+    const porPlaza = {};
+    conPlata.forEach((f) => {
+      const r = state.finanzas[f.id];
+      const neto = Number(r.recaudacion) - Number(r.gastos || 0);
+      porPlaza[f.ciudad] = porPlaza[f.ciudad] || { valor: 0, n: 0 };
+      porPlaza[f.ciudad].valor += neto; porPlaza[f.ciudad].n += 1;
+    });
+    const filasPlaza = Object.entries(porPlaza).sort((a, b) => b[1].valor - a[1].valor).slice(0, 10)
+      .map(([nombre, d]) => ({ nombre, valor: Math.round(d.valor), sub: `${d.n} fecha(s)` }));
+
+    const gastosFechas = conPlata.reduce((a, f) => a + Number(state.finanzas[f.id].gastos || 0), 0);
+    const cobrado = conPlata.reduce((a, f) => a + Number(state.finanzas[f.id].recaudacion), 0);
+    const gg = state.gastosGira.filter(enRango);
+    const totalGG = gg.reduce((a, g) => a + Number(g.monto), 0);
+    const porRubro = {};
+    conPlata.forEach((f) => Object.entries(gastosDetalleDe(state.finanzas[f.id])).forEach(([k, v]) => {
+      porRubro[k] = (porRubro[k] || 0) + Number(v || 0);
+    }));
+    gg.forEach((g) => { porRubro[g.rubro] = (porRubro[g.rubro] || 0) + Number(g.monto); });
+    const filasRubro = Object.entries(porRubro).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => ({ nombre: RUBROS[k] || k, valor: Math.round(v) }));
+
+    return `
+      <div class="seccion-titulo">📈 Resultado de la gira <span class="solo-vos">🔒 solo vos</span></div>
+      <div class="tiles privado">
+        <div class="tile"><b>${plata(cobrado)}</b><span>cobrado</span></div>
+        <div class="tile"><b>${plata(gastosFechas + totalGG)}</b><span>gastos (fechas + gira)</span></div>
+        <div class="tile tile-ancha"><b class="${cobrado - gastosFechas - totalGG < 0 ? 'negativo' : ''}">${plata(cobrado - gastosFechas - totalGG)}</b><span>resultado final</span></div>
+      </div>
+      <div class="seccion-titulo">Rentabilidad por plaza (neto)</div>
+      ${barras(filasPlaza, { plata: true })}
+      <div class="seccion-titulo">Gastos por rubro</div>
+      ${barras(filasRubro, { plata: true })}
+      <div class="seccion-titulo">🧾 Gastos generales de la gira</div>
+      <p class="small muted">Micros, vuelos y otros gastos que no son de una sola fecha. Los de cada fecha se cargan en su 💰.</p>
+      <div class="panel">
+        ${gg.length ? gg.slice().sort((a, b) => b.fecha.localeCompare(a.fecha)).map((g) => `
+          <button class="gasto-fila" data-action="editarGastoGira" data-id="${g.id}">
+            <span><b>${esc(g.concepto || RUBROS[g.rubro] || g.rubro)}</b><span class="small muted"> · ${esc(RUBROS[g.rubro] || g.rubro)} · ${esc(fechaCorta(g.fecha))}</span></span>
+            <span class="monto">${plata(g.monto)}</span></button>`).join('') : '<p class="small muted">Sin gastos generales cargados.</p>'}
+        <button class="btn bloque" data-action="nuevoGastoGira" style="margin-top:10px">+ Agregar gasto de gira</button>
+      </div>`;
+  }
+
+  function comparacionAnios() {
+    const anios = [...new Set(state.funciones.filter((f) => f.estado === 'realizada').map((f) => f.fecha.slice(0, 4)))].sort();
+    if (anios.length < 1) return '';
+    const filas = anios.map((a) => {
+      const fs = state.funciones.filter((f) => f.estado === 'realizada' && f.fecha.startsWith(a));
+      const conPub = fs.filter((f) => publico(f) != null);
+      const total = conPub.reduce((s, f) => s + publico(f), 0);
+      const ocup = conPub.map((f) => { const t = teatroDe(f.teatro_id); return t && t.capacidad ? publico(f) / t.capacidad : null; }).filter((x) => x != null);
+      const fila = { a, n: fs.length, total, prom: conPub.length ? Math.round(total / conPub.length) : null,
+        ocup: ocup.length ? Math.round(ocup.reduce((s, x) => s + x, 0) * 100 / ocup.length) : null };
+      if (state.isAdmin) {
+        const conPlata = fs.filter((f) => state.finanzas[f.id]?.recaudacion != null);
+        fila.cobrado = conPlata.reduce((s, f) => s + Number(state.finanzas[f.id].recaudacion), 0);
+        fila.neto = fila.cobrado - conPlata.reduce((s, f) => s + Number(state.finanzas[f.id].gastos || 0), 0)
+          - state.gastosGira.filter((g) => g.fecha.startsWith(a)).reduce((s, g) => s + Number(g.monto), 0);
+      }
+      return fila;
+    });
+    return `<div class="seccion-titulo">Comparación por año</div>
+      <div class="tabla-scroll"><table class="tabla-comp">
+        <thead><tr><th>Año</th><th>Funciones</th><th>Público</th><th>Promedio</th><th>Ocupación</th>
+          ${state.isAdmin ? '<th>Cobrado 🔒</th><th>Resultado 🔒</th>' : ''}</tr></thead>
+        <tbody>${filas.map((r) => `<tr><td><b>${r.a}</b></td><td>${numero(r.n)}</td><td>${numero(r.total)}</td>
+          <td>${r.prom != null ? numero(r.prom) : '—'}</td><td>${r.ocup != null ? r.ocup + '%' : '—'}</td>
+          ${state.isAdmin ? `<td>${plata(r.cobrado)}</td><td>${plata(r.neto)}</td>` : ''}</tr>`).join('')}</tbody>
+      </table></div>`;
+  }
+
+  // ---------- Página pública ----------
+  const linkPaginaPublica = () => location.origin + location.pathname.replace(/[^/]*$/, '') + 'publica.html';
 
   // ---------- Modal y formularios ----------
   function abrirModal(html) {
@@ -1751,6 +2415,25 @@
     irHoy: () => { const t = new Date(); state.mes = { y: t.getFullYear(), m: t.getMonth() }; state.diaSel = hoyISO(); renderMain(); },
     dia: (el) => { state.diaSel = state.diaSel === el.dataset.dia ? null : el.dataset.dia; renderMain(); },
     verAvisos: () => verAvisos(),
+    hojaRuta: (el) => hojaRuta(el.dataset.id),
+    imprimir: () => window.print(),
+    copiarLink: (el) => copiarTexto(el.dataset.link, 'Link copiado ✓'),
+    exportarCsv: () => exportarCsv(),
+    quitarContactoFecha: (el) => {
+      const f = state.funciones.find((x) => x.id === state.modalFuncionId);
+      if (!f) return;
+      const items = contactosDe(f).slice();
+      items.splice(Number(el.dataset.i), 1);
+      guardarContactosFecha(items);
+    },
+    dirModo: (el) => { state.dirModo = el.dataset.modo; renderMain(); },
+    nuevoContacto: () => formContacto(null),
+    editarContacto: (el) => formContacto(el.dataset.id),
+    borrarContacto: (el) => borrarContacto(el.dataset.id),
+    nuevoGastoGira: () => formGastoGira(null),
+    editarGastoGira: (el) => formGastoGira(el.dataset.id),
+    borrarGastoGira: (el) => borrarGastoGira(el.dataset.id),
+    borrarComentario: (el) => borrarComentario(el.dataset.id),
     verPendientes: () => verPendientes(),
     verRecordatorios: () => verRecordatorios(),
     editarFinanzas: (el) => formFinanzas(el.dataset.id),
@@ -1814,6 +2497,20 @@
     if (k === 'verPasadas') { state.verPasadas = e.target.checked; renderMain(); }
     if (k === 'statsAnio') { state.statsAnio = e.target.value; renderMain(); }
     if (k === 'mapaRango') { state.mapaRango = e.target.value; renderMain(); }
+    if (k === 'soloVerificar') { state.soloVerificar = e.target.checked; document.getElementById('lista-teatros').innerHTML = listaTeatros(); }
+    if (k === 'provContacto') { state.provContacto = e.target.value; document.getElementById('lista-contactos').innerHTML = listaContactos(); }
+    if (k === 'plantilla' && e.target.value) aplicarPlantilla(e.target.value);
+    if (k === 'desdeAgenda') {
+      const c = state.contactos.find((x) => x.id === e.target.value);
+      const fm = e.target.form;
+      if (c && fm) {
+        fm.elements.nombre.value = c.nombre || '';
+        fm.elements.telefono.value = c.telefono || '';
+        fm.elements.email.value = c.email || '';
+        const rol = [...fm.elements.rol.options].find((o) => normalizar(o.value) === normalizar(c.rol));
+        fm.elements.rol.value = rol ? rol.value : 'Otro';
+      }
+    }
     if (k === 'provTeatro') { state.provTeatro = e.target.value; document.getElementById('lista-teatros').innerHTML = listaTeatros(); }
     if (k === 'tipoFuncion') {
       const priv = e.target.value === 'privado';
@@ -1837,6 +2534,10 @@
   });
 
   document.addEventListener('input', (e) => {
+    if (e.target.dataset.input === 'buscaContacto') {
+      state.buscaContacto = e.target.value;
+      document.getElementById('lista-contactos').innerHTML = listaContactos();
+    }
     if (e.target.dataset.input === 'buscaTeatro') {
       state.buscaTeatro = e.target.value;
       document.getElementById('lista-teatros').innerHTML = listaTeatros();
@@ -1865,6 +2566,21 @@
         await guardarCierre(form);
       } else if (tipo === 'teatro') {
         await guardarTeatro(form);
+      } else if (tipo === 'contactoFecha') {
+        const fd = new FormData(form);
+        const c = { nombre: String(fd.get('nombre') || '').trim(), rol: fd.get('rol'),
+          telefono: String(fd.get('telefono') || '').trim() || null, email: String(fd.get('email') || '').trim() || null };
+        const f = state.funciones.find((x) => x.id === state.modalFuncionId);
+        if (!c.nombre || !f) return toast('Escribí el nombre del contacto.', true);
+        await guardarContactosFecha([...contactosDe(f), c]);
+      } else if (tipo === 'contacto') {
+        await guardarContacto(form);
+      } else if (tipo === 'venta') {
+        await guardarVenta(form);
+      } else if (tipo === 'comentario') {
+        await enviarComentario(form);
+      } else if (tipo === 'gastoGira') {
+        await guardarGastoGira(form);
       } else if (tipo === 'checkNuevo') {
         const texto = form.texto.value.trim();
         const f = state.funciones.find((x) => x.id === state.modalFuncionId);

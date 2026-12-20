@@ -2,13 +2,13 @@
    - Archivos de la app: primero la red (para recibir actualizaciones), si no hay red, la copia guardada.
    - Librerías externas y mosaicos del mapa: primero la copia guardada.
    - Supabase (datos) nunca se intercepta: los datos sin conexión los guarda la app aparte. */
-const VERSION = 'v8';
+const VERSION = 'v10';
 const CACHE_APP = 'gira-app-' + VERSION;
 const CACHE_LIBS = 'gira-libs-v1';
 const CACHE_MAPA = 'gira-mapa-v1';
 
 const APP = ['./', './index.html', './css/styles.css', './js/config.js', './js/app.js',
-  './icon.svg', './icon-180.png', './icon-512.png', './manifest.webmanifest'];
+  './icon.svg', './icon-180.png', './icon-512.png', './manifest.webmanifest', './publica.html'];
 const LIBS = [
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.3/dist/umd/supabase.js',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
